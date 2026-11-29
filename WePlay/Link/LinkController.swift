@@ -154,8 +154,14 @@ final class LinkController {
     /// 车机按 `id` 认设备（ft-app 也是持久化自己的 id 才有免码 quick 路径）。
     /// 之前每次重发都新生成 UUID，同一次配对里对车机自称了四五个身份，
     /// 等于中途换手机——这是 b97 静默的直接原因之一。
+    ///
+    /// b111：存储键升级为 v2，强制换新身份。旧 id（v1 键里的 UUID）在 b103 当天
+    /// 被一次意外的"建网阶段带 PIN"请求污染：ICCOA 车机会持久化手机识别信息
+    /// （官方隐私清单），配对失败/异常记录也随 id 持久化，此后同一 id 的所有
+    /// Client Info（b104–b110）都被车机写 ACK 但静默不回凭证。换新 id = 车机
+    /// 当成新设备重新走首配流程。旧键不删除、不再读取。
     private static func stableClientID() -> String {
-        let key = "weplay.client.info.id"
+        let key = "weplay.client.info.id.v2"
         if let v = UserDefaults.standard.string(forKey: key), !v.isEmpty { return v }
         let v = UUID().uuidString
         UserDefaults.standard.set(v, forKey: key)
@@ -476,10 +482,11 @@ final class LinkController {
         // 上次 stop 可能停掉了媒体监听，重新起一个（端口随 startSession 通告给 iPhone）。
         startMediaSession()
 
-        // 无缓存时先独立完成 BLE，避免虚拟 accessory 的 iAP2 SYN 与车机 GATT 建链并行争用。
-        // 有缓存凭证时维持快速路径，立即启动虚拟 accessory。
+        // b111 恢复 b103 配置：虚拟 accessory 先启动（b110 实测延后启动对 BLE
+        // 无任何影响，"iAP2 与 GATT 并行争用"假设已被证伪）。
+        if transport == nil { startTransport() }
+
         if let reply = cachedReply {
-            if transport == nil { startTransport() }
             diag.log("管线", "有缓存凭证（SSID=\(reply.ssid)），先检查当前车机网络")
             phase = .bleConnected
             joinCarWiFi(reply)
@@ -499,8 +506,7 @@ final class LinkController {
         let mac = transport?.accessoryMAC ?? "02:00:00:00:00:00"
         bleBootstrap.accessoryMAC = mac
         bleBootstrap.clientID = Self.stableClientID()
-        // 重连时沿用本次会话已输入的配对码（车机码约 120 秒刷新，会话内复用）
-        if let pin = savedPin { bleBootstrap.submitPinCode(pin) }
+        diag.log("BLE", "身份 id=…\(String(Self.stableClientID().suffix(6)))（b111 起为 v2 新身份，建网请求不带 PIN）")
         bleBootstrap.onLog = { diag.log("BLE", $0) }
         bleBootstrap.onFailure = { diag.error("BLE", String(describing: $0)) }
         bleBootstrap.onCredentials = { [weak self] reply in
@@ -509,8 +515,6 @@ final class LinkController {
             self.bleTimeout = nil
             diag.log("BLE", "✅ 凭证到手 SSID=\(reply.ssid) freq=\(reply.freq) port=\(reply.port)")
             self.cachedReply = reply
-            // BLE 完成后才启动虚拟 accessory，避免 iAP2 SYN 与 GATT 建链并行。
-            if self.transport == nil { self.startTransport() }
             self.phase = .bleConnected
             self.joinCarWiFi(reply)
         }

@@ -34,3 +34,25 @@ set_secrets.py
 # 第三方参考源码（本地研读用，禁止进公开仓库）
 carwithin_ref/
 oxp_stream_ref/
+autocplay_ref/
+carlife_unified_ref/
+carplaycast_ref/
+ignition_ref/
+
+# 第三方参考源码（本地研读用，禁止进公开仓库）
+carvex_ref/
+carvex_research_ref/
+akicar_link_ref/
+miauto_ref/
+allplay_ref/
+hypercar_ref/
+mcarplay_ref/
+iccoa2_ref/
+opencarlink_ref/
+
+# 第三方参考源码（本地研读用，禁止进公开仓库）
+aionlink_ref/
+carbridge_ref/
+ftapp_ref/
+wheelplay_ref/
+xhcarlink_ref/
