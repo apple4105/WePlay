@@ -197,17 +197,28 @@ final class LinkBootstrap: NSObject {
         }
     }
 
-    /// 凭证回复看门狗：**只等一次，不再重发**。
+    /// 凭证回复看门狗：**只等一次，不再自动重发**。
     ///
     /// 之前每 6 秒重发、12 秒还要 rediscover，而 `id` 每次都重新随机——
     /// 同一次配对里对车机自称了四五个不同身份，等于中途换了四五台手机
     /// （b91 成功时是一次干净请求、30ms 就回凭证；b97 连灌十几次全是静默）。
     /// 真实手机的时序就是"写一次 Client Info，等车机回"。
+    ///
+    /// b112：6 秒无回复 → 触发 `onPinCodeRequired`（**在 GATT 仍存活的窗口内**
+    /// 提示输码）。这是 ft-app 写明的首配流程：无 PIN 的 Client Info 被车机
+    /// 静默忽略时，说明车机在等带 `pinCodeOrAuthentication` 的补发。b111 已证
+    /// 全新 id 也被静默——身份不是变量，缺的是码。连接不停，等用户输码后
+    /// `submitPinCode` 在同一条链路上带码补发一次。
     private func scheduleReplyWatchdog() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self, self.replyPending else { return }
-            self.onLog?("[link] 6 秒无凭证回复；BLE 本轮结束，不在 GATT 阶段猜测配对码")
-
+            if self.pinPromptIssued {
+                self.onLog?("[link] 补发（带 PIN）后 6 秒仍无凭证回复——码可能已过期刷新（车机约 120 秒一换），重试用最新码")
+                return
+            }
+            self.pinPromptIssued = true
+            self.onLog?("[link] 6 秒无凭证回复 → 车机可能在等首次配对码：看车机 ICCOA 页上的 6 位码并输入")
+            self.onPinCodeRequired?(self.clientID)
         }
     }
 

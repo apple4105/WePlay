@@ -519,9 +519,14 @@ final class LinkController {
             self.joinCarWiFi(reply)
         }
         // 配对码由 UI 输入后调 bleBootstrap.submitPinCode(_:)
-        bleBootstrap.onPinCodeRequired = { _ in
-            diag.log("BLE", "车机未返回网络凭证——请查看屏幕配对码并输入")
-            DispatchQueue.main.async { PipelineState.shared.pinRequired = true }
+        // b112：6 秒无回复时在 GATT 存活窗口内弹码（ft-app 首配流程），
+        // 并把本轮总超时从 20 秒放宽到 60 秒，留出读码+输码时间。
+        bleBootstrap.onPinCodeRequired = { [weak self] _ in
+            diag.log("BLE", "车机未回凭证 → 弹出配对码输入：请看车机 ICCOA 页的 6 位码（约 120 秒刷新一次），输完自动带码补发")
+            DispatchQueue.main.async {
+                PipelineState.shared.pinRequired = true
+                self?.extendBleReplyWindowForPin()
+            }
         }
 
         let foreground = UIApplication.shared.applicationState == .active
@@ -542,7 +547,7 @@ final class LinkController {
             let replyTimeout = DispatchWorkItem { [weak self] in
                 guard let self, self.cachedReply == nil,
                       self.phase == .bleScanning || self.phase == .bleConnected else { return }
-                diag.warn("BLE", "20 秒未收到凭证回复。请看上面三行定性：①『写特征成功』= 车机收到了但不回 → 车机侧策略/身份问题；②『写入 8 秒未确认』或『写特征失败』= 车机 GATT 没收下（MTU/CCCD/栈忙）；③只有 PhoneRequest 没有后续 = 请求根本没发出去")
+                diag.warn("BLE", "本轮超时（弹码后最长 60 秒）未收到凭证回复。定性：①输码补发后仍静默 = 码过期/车机侧状态问题（车机 ICCOA 页可尝试『忘记设备』）；②『写特征成功』无码弹窗 = 车机收到了但不回也不等码；③写无确认 = GATT 没收下")
                 diag.log("管线", "确认车机 CarLink 状态后，再按「连接车机」重试")
                 self.bleBootstrap?.stop()
                 self.bleBootstrap = nil
@@ -569,6 +574,24 @@ final class LinkController {
         }
         bleTimeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+    }
+
+    /// b112：弹码后把本轮"等凭证"窗口从 20 秒放宽到 60 秒（读码 + 输码，
+    /// 车机码约 120 秒刷新）。仅在凭证仍未到手时生效；GATT 连接保持存活，
+    /// submitPin → bleBootstrap.submitPinCode 会在同一条链路上带码补发。
+    private func extendBleReplyWindowForPin() {
+        bleTimeout?.cancel()
+        let replyTimeout = DispatchWorkItem { [weak self] in
+            guard let self, self.cachedReply == nil,
+                  self.phase == .bleScanning || self.phase == .bleConnected else { return }
+            Diagnostics.shared.warn("BLE", "弹码后 60 秒仍未收到凭证回复（含带码补发）。码约 120 秒刷新——重试要用最新码；仍不行则在车机 ICCOA 页『忘记设备』后重来")
+            Diagnostics.shared.log("管线", "确认车机 CarLink 状态后，再按「连接车机」重试")
+            self.bleBootstrap?.stop()
+            self.bleBootstrap = nil
+            self.phase = .carNotFound
+        }
+        bleTimeout = replyTimeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: replyTimeout)
     }
 
     /// 用户在扫描过程中按"停止"：取消扫描与超时，回到就绪待机。
