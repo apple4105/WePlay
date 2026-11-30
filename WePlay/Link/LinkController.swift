@@ -511,7 +511,14 @@ final class LinkController {
         // 绝不能在 setNotifyValue 之后再补发：本车机不回 CCCD 确认，订阅挂死后
         // 排在后面的写会被 CoreBluetooth 队列永久挡住（b112 日志实证：带 PIN 的
         // 写既无写确认也无回复，码根本没送到车机）。一次性旗标，普通轮次不带码。
-        let pinForThisRound = pinForNextBleRound
+        var pinForThisRound = pinForNextBleRound
+        if pinForThisRound == nil, let pin = savedPin, let at = savedPinAt {
+            let age = Date().timeIntervalSince(at)
+            if age < 90 {
+                pinForThisRound = pin
+                diag.log("BLE", "沿用 \(Int(age)) 秒前输入的配对码（<90 秒仍有效）")
+            }
+        }
         if let pin = pinForThisRound {
             pinForNextBleRound = nil
             bleBootstrap.presetPin(pin)
@@ -685,6 +692,11 @@ final class LinkController {
     /// 带码补发必须走新链路首写才能可靠送达。
     private var pinForNextBleRound: String?
 
+    /// b116：BLE 分支输入配对码的时间戳。90 秒内的码视为仍有效（车机约 120 秒
+    /// 刷新），下一次连接自动首写带码，不用重新走一轮无码请求——车机收到无码
+    /// 请求后约 10 秒就进"失败"状态，重试必须一步到位。
+    private var savedPinAt: Date?
+
     /// 后台自动发现拿到凭证后置位——App 打开时自动续连（用户点通知即可）
     var autoConnectPending = false
     /// CarPlay 媒体管道（iPhone 回环 → RTP → 车机），WFD 就绪后创建
@@ -810,6 +822,7 @@ final class LinkController {
             carlinkSession?.submitPin(code)
         } else if phase == .bleScanning || phase == .bleConnected {
             savedPin = code
+            savedPinAt = Date()
             // b113：不在这条已被 setNotifyValue 挂死的 GATT 链路上补发——
             // 丢弃当前链路，新链路第一笔写就带 PIN（写完确认再订阅）。
             // b112 实证：订阅后补发的带码写连写确认都没有，码没送到车机。
@@ -826,6 +839,7 @@ final class LinkController {
             //"失败"状态、之后连新链路也不再处理——所以必须在它进入失败前把
             //带码请求送到，不能先发无码、等 6 秒再补。
             savedPin = code
+            savedPinAt = Date()
             pinForNextBleRound = code
             Diagnostics.shared.log("配对码", "已预存配对码：立即带码发起连接（第一笔写即带 PIN）")
             connectToCar()
@@ -967,6 +981,7 @@ final class LinkController {
         linkParser?.controlSessionID = nil
         identificationSent = false
         savedPin = nil
+        savedPinAt = nil
         txSequence = 0
         rxSequence = 0
         PipelineState.shared.pinRequired = false
