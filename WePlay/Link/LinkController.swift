@@ -553,7 +553,7 @@ final class LinkController {
             // 相位推进到"已连车机"，UI 才会显示 20% + 「正在拿取网络凭证」，
             // 而不是一直停在"搜索中"（b97 里用户看到的"卡 20% 都没有"就是这个）
             if self.phase == .bleScanning { self.phase = .bleConnected }
-            diag.log("BLE", "车机已连上，等待凭证回复（最长 \(pinForThisRound ? 60 : 20) 秒）")
+            diag.log("BLE", "车机已连上，等待凭证回复（最长 \(pinForThisRound != nil ? 60 : 20) 秒）")
             let replyTimeout = DispatchWorkItem { [weak self] in
                 guard let self, self.cachedReply == nil,
                       self.phase == .bleScanning || self.phase == .bleConnected else { return }
@@ -566,7 +566,7 @@ final class LinkController {
             self.bleTimeout = replyTimeout
             DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: replyTimeout)
             // 带码轮次：直接给足 60 秒（码已发出，等车机验证+回推）
-            if pinForThisRound { self.extendBleReplyWindowForPin() }
+            if pinForThisRound != nil { self.extendBleReplyWindowForPin() }
         }
 
         bleBootstrap.startScanning()
