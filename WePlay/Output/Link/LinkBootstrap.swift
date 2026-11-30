@@ -114,6 +114,16 @@ final class LinkBootstrap: NSObject {
         requestCredentials(forceAfterPin: true)
     }
 
+    /// b113：连接建立**之前**预设配对码——本轮第一笔 PhoneRequest 就带 PIN。
+    ///
+    /// 这是带码请求唯一可靠的时序：本车机不回 CCCD 确认，`setNotifyValue`
+    /// 一旦挂起，CoreBluetooth 串行队列会永久挡住后面的写（b112 实证：
+    /// 订阅后补发的带码写既无写确认也无回复）。预设后不再弹码、不再补发。
+    func presetPin(_ code: String) {
+        lastPinCode = code
+        pinPromptIssued = true
+    }
+
     // MARK: - 内部
 
     /// 用户输入的 6 位配对码（写入 Client Info 的 pinCodeOrAuthentication）
@@ -213,7 +223,7 @@ final class LinkBootstrap: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self, self.replyPending else { return }
             if self.pinPromptIssued {
-                self.onLog?("[link] 补发（带 PIN）后 6 秒仍无凭证回复——码可能已过期刷新（车机约 120 秒一换），重试用最新码")
+                self.onLog?("[link] 带码请求（PIN=有）后 6 秒仍无凭证回复——码可能已过期（车机约 120 秒一换），重试用最新码")
                 return
             }
             self.pinPromptIssued = true

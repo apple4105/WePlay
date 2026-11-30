@@ -506,7 +506,17 @@ final class LinkController {
         let mac = transport?.accessoryMAC ?? "02:00:00:00:00:00"
         bleBootstrap.accessoryMAC = mac
         bleBootstrap.clientID = Self.stableClientID()
-        diag.log("BLE", "身份 id=…\(String(Self.stableClientID().suffix(6)))（b111 起为 v2 新身份，建网请求不带 PIN）")
+        diag.log("BLE", "身份 id=…\(String(Self.stableClientID().suffix(6)))（b111 起为 v2 新身份）")
+        // b113：用户刚输入的配对码 → 本轮**第一笔写**就带上（写完确认再订阅）。
+        // 绝不能在 setNotifyValue 之后再补发：本车机不回 CCCD 确认，订阅挂死后
+        // 排在后面的写会被 CoreBluetooth 队列永久挡住（b112 日志实证：带 PIN 的
+        // 写既无写确认也无回复，码根本没送到车机）。一次性旗标，普通轮次不带码。
+        let pinForThisRound = pinForNextBleRound
+        if let pin = pinForThisRound {
+            pinForNextBleRound = nil
+            bleBootstrap.presetPin(pin)
+            diag.log("BLE", "带码重连：新链路首写即带 PIN（写完确认再订阅）")
+        }
         bleBootstrap.onLog = { diag.log("BLE", $0) }
         bleBootstrap.onFailure = { diag.error("BLE", String(describing: $0)) }
         bleBootstrap.onCredentials = { [weak self] reply in
@@ -518,11 +528,11 @@ final class LinkController {
             self.phase = .bleConnected
             self.joinCarWiFi(reply)
         }
-        // 配对码由 UI 输入后调 bleBootstrap.submitPinCode(_:)
+        // 配对码由 UI 输入 → submitPin → 丢弃当前链路、带码重连（b113）
         // b112：6 秒无回复时在 GATT 存活窗口内弹码（ft-app 首配流程），
         // 并把本轮总超时从 20 秒放宽到 60 秒，留出读码+输码时间。
         bleBootstrap.onPinCodeRequired = { [weak self] _ in
-            diag.log("BLE", "车机未回凭证 → 弹出配对码输入：请看车机 ICCOA 页的 6 位码（约 120 秒刷新一次），输完自动带码补发")
+            diag.log("BLE", "车机未回凭证 → 弹出配对码输入：请看车机 ICCOA 页的 6 位码（约 120 秒刷新一次），输完自动带码重连")
             DispatchQueue.main.async {
                 PipelineState.shared.pinRequired = true
                 self?.extendBleReplyWindowForPin()
@@ -543,7 +553,7 @@ final class LinkController {
             // 相位推进到"已连车机"，UI 才会显示 20% + 「正在拿取网络凭证」，
             // 而不是一直停在"搜索中"（b97 里用户看到的"卡 20% 都没有"就是这个）
             if self.phase == .bleScanning { self.phase = .bleConnected }
-            diag.log("BLE", "车机已连上，等待凭证回复（最长 20 秒）")
+            diag.log("BLE", "车机已连上，等待凭证回复（最长 \(pinForThisRound ? 60 : 20) 秒）")
             let replyTimeout = DispatchWorkItem { [weak self] in
                 guard let self, self.cachedReply == nil,
                       self.phase == .bleScanning || self.phase == .bleConnected else { return }
@@ -555,6 +565,8 @@ final class LinkController {
             }
             self.bleTimeout = replyTimeout
             DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: replyTimeout)
+            // 带码轮次：直接给足 60 秒（码已发出，等车机验证+回推）
+            if pinForThisRound { self.extendBleReplyWindowForPin() }
         }
 
         bleBootstrap.startScanning()
@@ -577,14 +589,15 @@ final class LinkController {
     }
 
     /// b112：弹码后把本轮"等凭证"窗口从 20 秒放宽到 60 秒（读码 + 输码，
-    /// 车机码约 120 秒刷新）。仅在凭证仍未到手时生效；GATT 连接保持存活，
-    /// submitPin → bleBootstrap.submitPinCode 会在同一条链路上带码补发。
+    /// 车机码约 120 秒刷新）。仅在凭证仍未到手时生效。
+    /// b113：输码不再走"同链路补发"，而是 submitPin 丢弃当前链路、带码重连；
+    /// 带码轮次在 onConnected 时直接调用本方法获得 60 秒窗口。
     private func extendBleReplyWindowForPin() {
         bleTimeout?.cancel()
         let replyTimeout = DispatchWorkItem { [weak self] in
             guard let self, self.cachedReply == nil,
                   self.phase == .bleScanning || self.phase == .bleConnected else { return }
-            Diagnostics.shared.warn("BLE", "弹码后 60 秒仍未收到凭证回复（含带码补发）。码约 120 秒刷新——重试要用最新码；仍不行则在车机 ICCOA 页『忘记设备』后重来")
+            Diagnostics.shared.warn("BLE", "本轮 60 秒仍未收到凭证回复。①普通轮：无码弹窗说明车机收到了但不回也不等码；②带码轮：码可能过期（约 120 秒刷新）或码不对——重试用最新码，仍不行则在车机 ICCOA 页『忘记设备』后重来")
             Diagnostics.shared.log("管线", "确认车机 CarLink 状态后，再按「连接车机」重试")
             self.bleBootstrap?.stop()
             self.bleBootstrap = nil
@@ -665,6 +678,12 @@ final class LinkController {
 
     /// 本次会话输入的 6 位配对码（重连时复用）
     private var savedPin: String?
+
+    /// b113：下一次 BLE 轮次要预设的配对码（仅由"弹码后用户输入"设置，
+    /// 一次性消费）。用途是让新链路的第一笔 PhoneRequest 就带 PIN——
+    /// 本车机不回 CCCD 确认，订阅挂起后补发写会被 CoreBluetooth 队列挡住，
+    /// 带码补发必须走新链路首写才能可靠送达。
+    private var pinForNextBleRound: String?
 
     /// 后台自动发现拿到凭证后置位——App 打开时自动续连（用户点通知即可）
     var autoConnectPending = false
@@ -783,15 +802,24 @@ final class LinkController {
         phase = .wifiJoined
     }
 
-    /// UI 配对码输入 → Carlink 认证续跑
+    /// UI 配对码输入 → Carlink 认证续跑 / BLE 带码重连
     func submitPin(_ code: String) {
         Diagnostics.shared.log("配对码", "用户输入（\(code.count) 位）")
         if carlinkSession?.awaitingPin == true {
             savedPin = code
             carlinkSession?.submitPin(code)
-        } else if bleBootstrap?.isConnected == true {
+        } else if phase == .bleScanning || phase == .bleConnected {
             savedPin = code
-            bleBootstrap?.submitPinCode(code)
+            // b113：不在这条已被 setNotifyValue 挂死的 GATT 链路上补发——
+            // 丢弃当前链路，新链路第一笔写就带 PIN（写完确认再订阅）。
+            // b112 实证：订阅后补发的带码写连写确认都没有，码没送到车机。
+            Diagnostics.shared.log("BLE", "带码重连：丢弃当前 GATT，新链路首写带 PIN")
+            bleTimeout?.cancel()
+            bleTimeout = nil
+            bleBootstrap?.stop()
+            bleBootstrap = nil
+            pinForNextBleRound = code
+            scanBLE()
         } else {
             Diagnostics.shared.warn("配对码", "当前没有等待 PIN 的 BLE 或 Carlink 会话，忽略输入")
         }
