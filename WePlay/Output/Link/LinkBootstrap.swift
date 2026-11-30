@@ -84,6 +84,7 @@ final class LinkBootstrap: NSObject {
     }
 
     func stop() {
+        stopping = true
         if central.isScanning { central.stopScan() }
         if let peripheral {
             central.cancelPeripheralConnection(peripheral)
@@ -134,6 +135,16 @@ final class LinkBootstrap: NSObject {
 
     /// CCCD 是否已确认启用（启用后要按官方顺序补发请求）
     private var cccdEnabled = false
+
+    /// b115：didUpdateNotificationStateFor 是否真的回来过（cccdEnabled 在发起订阅时
+    /// 就会乐观置真，不能用来判断"车机应答了描述符写"）
+    private var cccdConfirmed = false
+
+    /// 连接建立时间（断开日志里算链路维持时长）
+    private var connectedAt: Date?
+
+    /// 是否由本地 stop() 主动关闭（区分"车机主动断开"与"App 主动断开"）
+    private var stopping = false
 
     /// 是否已经发起过 PhoneRequest 写入
     private var credentialWriteStarted = false
@@ -287,6 +298,7 @@ extension LinkBootstrap: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         isConnected = true
+        connectedAt = Date()
         onLog?("[link] 已连接，发现服务")
         onConnected?()
         logWiFiState()
@@ -306,12 +318,22 @@ extension LinkBootstrap: CBCentralManagerDelegate {
         didDisconnectPeripheral peripheral: CBPeripheral,
         error: Error?
     ) {
+        let elapsed = connectedAt.map { String(format: "%.1f", Date().timeIntervalSince($0)) } ?? "?"
         isConnected = false
-        onLog?("[link] 连接断开：\(error?.localizedDescription ?? "用户取消")")
+        if stopping {
+            onLog?("[link] 本地关闭连接（App 主动 stop，维持 \(elapsed) 秒）")
+        } else if let e = error {
+            let ne = e as NSError
+            onLog?("[link] 连接断开（维持 \(elapsed) 秒，错误）：\(ne.localizedDescription) [\(ne.domain) \(ne.code)]")
+            onFailure?(e)
+        } else {
+            // error=nil 且非本地 stop 的断开 = 对端主动关闭：车机侧自己结束了这条链路
+            onLog?("[link] 车机主动断开（链路维持 \(elapsed) 秒，无错误——对端优雅关闭）")
+        }
         self.peripheral = nil
         phoneCharacteristic = nil
         headUnitCharacteristic = nil
-        if let error { onFailure?(error) }
+        connectedAt = nil
     }
 }
 
@@ -401,6 +423,13 @@ extension LinkBootstrap: CBPeripheralDelegate {
         if characteristic.properties.contains(.notify) {
             onLog?("[link] setNotifyValue(true)（订阅通知，CCCD 0x0001）")
             peripheral.setNotifyValue(true, for: characteristic)
+            // b115：3 秒仍无 CCCD 确认 = 车机没应答描述符写 → 订阅挂起。
+            // 若车机"只在收到 Client Info 时推一次 Server Info"，这次推送因 iOS
+            // 未订阅会直接丢弃（xhcoding 手册：它不重发）。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self, !self.cccdConfirmed, self.isConnected else { return }
+                self.onLog?("[link] ⚠️ CCCD 3 秒无确认——车机未应答描述符写，订阅可能挂起（若车机只推一次 Server Info，此轮已被丢弃）")
+            }
         } else {
             onLog?("[link] 对端特征无 notify 属性（属性 \(characteristic.properties.rawValue)），无法订阅；直接写 Client Info")
             requestCredentials()
@@ -422,9 +451,11 @@ extension LinkBootstrap: CBPeripheralDelegate {
     ) {
         guard characteristic.uuid == Link.headUnitCharacteristicUUID else { return }
         if let error {
-            onLog?("[link] CCCD 订阅失败：\(error.localizedDescription) → 兼容路径直写 PhoneRequest")
+            let ne = error as NSError
+            onLog?("[link] CCCD 订阅失败：\(ne.localizedDescription) [\(ne.domain) \(ne.code)] → 兼容路径直写 PhoneRequest")
             requestCredentials()
         } else {
+            cccdConfirmed = true
             onLog?("[link] ✅ CCCD 订阅已确认（isNotifying=\(characteristic.isNotifying)）")
             cccdEnabled = characteristic.isNotifying
         }

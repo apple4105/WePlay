@@ -515,7 +515,7 @@ final class LinkController {
         if let pin = pinForThisRound {
             pinForNextBleRound = nil
             bleBootstrap.presetPin(pin)
-            diag.log("BLE", "带码重连：新链路首写即带 PIN（写完确认再订阅）")
+            diag.log("BLE", "本轮首写即带 PIN（写完确认再订阅）")
         }
         bleBootstrap.onLog = { diag.log("BLE", $0) }
         bleBootstrap.onFailure = { diag.error("BLE", String(describing: $0)) }
@@ -821,7 +821,14 @@ final class LinkController {
             pinForNextBleRound = code
             scanBLE()
         } else {
-            Diagnostics.shared.warn("配对码", "当前没有等待 PIN 的 BLE 或 Carlink 会话，忽略输入")
+            // b115：未连接时输入 = **预输码**。下一次连接的第一笔写就带 PIN
+            //（OpenXPlay 0.4.0/405 同款）。本车机收到无码请求后约 10 秒就会进
+            //"失败"状态、之后连新链路也不再处理——所以必须在它进入失败前把
+            //带码请求送到，不能先发无码、等 6 秒再补。
+            savedPin = code
+            pinForNextBleRound = code
+            Diagnostics.shared.log("配对码", "已预存配对码：立即带码发起连接（第一笔写即带 PIN）")
+            connectToCar()
         }
         PipelineState.shared.pinRequired = false
     }

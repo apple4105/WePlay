@@ -253,20 +253,20 @@ struct HomeView: View {
         }
     }
 
-    /// 手输配对码入口。
+    /// 手输配对码入口（也可在连接前**预输**）。
     ///
-    /// 官方流程里 BLE 建网阶段不需要配对码，但车机屏若真弹出配对码，
-    /// 用户得有个地方能填——否则只能干等。连接全程都显示。
+    /// b115：提前输入后立即带码发起连接，第一笔 PhoneRequest 就带
+    /// pinCodeOrAuthentication——避免先发无码请求、车机 10 秒内进入"失败"
+    /// 状态后连新链路也不再处理。连接进行中再输入则触发带码重连。
     private var pinEntryButton: some View {
         Button {
             showPinInput = true
         } label: {
-            Label("车机屏幕显示了配对码？点此输入", systemImage: "keyboard")
+            Label("车机屏幕有配对码？点此输入（可提前）", systemImage: "keyboard")
                 .font(.system(size: 13))
                 .foregroundColor(Color(white: 0.45))
         }
-        .disabled(state.phaseText == LinkController.Phase.idle.rawValue
-                  || state.phaseText == LinkController.Phase.carPlayActive.rawValue)
+        .disabled(state.phaseText == LinkController.Phase.carPlayActive.rawValue)
         .padding(.top, -16)
     }
 
