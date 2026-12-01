@@ -46,6 +46,11 @@ final class LinkBootstrap: NSObject {
     /// Client Info 的 `id`：**6 位十六进制**（真实手机是 "a1b2c3" 这种，不是 UUID）
     var clientID: String = "000001"
 
+    /// b118：Client Info 的 `type`（1001=P2P / 1002=热点(可回退 P2P) / 1003=双模）。
+    /// 车机 ShareLinkService.a(int) 的分支决定：1001 在车机仅支持热点时会被
+    /// 立即拒绝；1002 在三种车机配置下都有可用路径。由 LinkController 从设置注入。
+    var clientInfoType: Int = Link.defaultClientInfoType
+
     private var selfMAC: String { accessoryMAC }
 
     /// 已见过的周围设备（只用于计数，不再逐条打日志）
@@ -200,7 +205,7 @@ final class LinkBootstrap: NSObject {
             if let pin = lastPinCode, !pin.isEmpty {
                 fields.append("\"pinCodeOrAuthentication\":\(esc(pin))")
             }
-            fields.append("\"type\":\(Link.typeNetworkBootstrap)")
+            fields.append("\"type\":\(clientInfoType)")
             let json = Data(("{" + fields.joined(separator: ",") + "}").utf8)
 
             // 保留当前真机验证过的 withResponse 写入顺序；BLE 回复可能由通知送达。
@@ -208,7 +213,7 @@ final class LinkBootstrap: NSObject {
             let writeType: CBCharacteristicWriteType = json.count <= maxWith ? .withResponse : .withoutResponse
 
             onLog?("[link] 写入上限：withResponse=\(maxWith) B；请求 \(json.count) B")
-            onLog?("[link] → PhoneRequest（\(writeType == .withResponse ? "withResponse" : "withoutResponse")，PIN=\(lastPinCode == nil ? "无" : "有")）")
+            onLog?("[link] → PhoneRequest（\(writeType == .withResponse ? "withResponse" : "withoutResponse")，PIN=\(lastPinCode == nil ? "无" : "有")，type=\(clientInfoType))")
 
             replyPending = true
             peripheral.writeValue(json, for: phoneCharacteristic, type: writeType)

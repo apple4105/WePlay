@@ -5,6 +5,7 @@ import UIKit
 struct SettingsView: View {
     @AppStorage("wifi_auto_join") var wifiAutoJoin = false
     @AppStorage("audio_route") var audioRoute = "bluetooth"
+    @AppStorage(Link.clientInfoTypeKey) var clientInfoType = Link.defaultClientInfoType
     @Environment(\.dismiss) var dismiss
 
     var body: some View {
@@ -21,6 +22,18 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
+                }
+
+                Section("连接类型（Client Info type）") {
+                    Picker("type", selection: $clientInfoType) {
+                        Text("1002 热点（推荐，可自动回退 P2P）").tag(1002)
+                        Text("1001 Wi-Fi Direct (P2P)").tag(1001)
+                        Text("1003 双模").tag(1003)
+                    }
+                    .pickerStyle(.inline)
+                    Text("车机反汇编结论：手机发 1001 而车机仅支持热点时会被立即拒绝并显示失败；1002 在三种车机配置下都有可用路径。默认 1002。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 }
 
                 Section("音频路由") {

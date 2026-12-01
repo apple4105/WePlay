@@ -506,7 +506,12 @@ final class LinkController {
         let mac = transport?.accessoryMAC ?? "02:00:00:00:00:00"
         bleBootstrap.accessoryMAC = mac
         bleBootstrap.clientID = Self.stableClientID()
-        diag.log("BLE", "身份 id=…\(String(Self.stableClientID().suffix(6)))（b111 起为 v2 新身份）")
+        // b118：连接类型可配置（默认 1002）。车机反汇编：手机 1001 而车机仅支持
+        // 热点配置时会被立即拒绝（"phone don't support wireless → USB"）；1002
+        // 在三种车机配置下都有可用路径（仅 P2P 时自动回退 P2P）。
+        bleBootstrap.clientInfoType = (UserDefaults.standard.object(forKey: Link.clientInfoTypeKey) as? Int)
+            ?? Link.defaultClientInfoType
+        diag.log("BLE", "身份 id=…\(String(Self.stableClientID().suffix(6)))（v2 新身份），type=\(bleBootstrap.clientInfoType)")
         // b113：用户刚输入的配对码 → 本轮**第一笔写**就带上（写完确认再订阅）。
         // 绝不能在 setNotifyValue 之后再补发：本车机不回 CCCD 确认，订阅挂死后
         // 排在后面的写会被 CoreBluetooth 队列永久挡住（b112 日志实证：带 PIN 的

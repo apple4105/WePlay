@@ -39,6 +39,18 @@ enum Link {
     static let typeNetworkBootstrap: Int = 1001
     static let typeSecondRound: Int = 1002
 
+    /// b118：Client Info 的 `type` 默认值。
+    ///
+    /// 反汇编车机 BeanPhoneLinkFusion 的 ShareLinkService.a(int) 实锤：
+    /// 手机发 1001 而车机当前配置仅支持热点（r=1002）时，车机直接走
+    /// "the phone don't support wireless connection. please plugin USB" →
+    /// 立刻报失败；而手机发 1002 时车机在"仅 P2P"配置下会自动回退到 P2P
+    /// （"phone expect ap connection, car only supports p2p, use p2p instead"）。
+    /// 即 1002 在三种车机配置（P2P/AP/双模）下都有可用路径，1001 不是。
+    /// 设置页可切换（1001/1002/1003）。
+    static let defaultClientInfoType: Int = 1002
+    static let clientInfoTypeKey = "client_info_type"
+
     // MARK: - 载荷
 
     /// 手机发给车机的请求
