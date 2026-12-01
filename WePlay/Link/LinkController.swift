@@ -543,12 +543,12 @@ final class LinkController {
         // 配对码由 UI 输入 → submitPin → 丢弃当前链路、带码重连（b113）
         // b112：6 秒无回复时在 GATT 存活窗口内弹码（ft-app 首配流程），
         // 并把本轮总超时从 20 秒放宽到 60 秒，留出读码+输码时间。
-        bleBootstrap.onPinCodeRequired = { [weak self] _ in
-            diag.log("BLE", "车机未回凭证 → 弹出配对码输入：请看车机 ICCOA 页的 6 位码（约 120 秒刷新一次），输完自动带码重连")
-            DispatchQueue.main.async {
-                PipelineState.shared.pinRequired = true
-                self?.extendBleReplyWindowForPin()
-            }
+        // b119：不再自动弹配对码输入——车机反汇编已证 PIN 不参与 BLE 建网
+        //（车机只解析 id/name/model/band/mac/type）。此处的静默几乎总是
+        //"车机 ICCOA 打开已超 10 秒、自己判失败"，正确处理是重开车机 ICCOA
+        // 并立即重连；弹框只会诱导用户输码并触发无意义的重连。
+        bleBootstrap.onPinCodeRequired = { _ in
+            diag.log("BLE", "车机未回凭证：最可能是车机 ICCOA 打开已超过 10 秒（车机自己判了失败，之后请求全部丢弃）。请重新点开车机 ICCOA 并立即重按启动——配对码对 BLE 建网无效，不需要输入")
         }
 
         let foreground = UIApplication.shared.applicationState == .active
@@ -583,6 +583,11 @@ final class LinkController {
 
         bleBootstrap.startScanning()
         phase = .bleScanning
+        // b119：车机代码实锤——点开 ICCOA 后它只等 10 秒：10 秒内没有手机完成
+        // Client Info，车机自己判 "open failure"（屏幕显示失败）并关掉 Wi-Fi 服务
+        // 句柄，之后的请求全部静默丢弃（我们的日志表现为写确认正常、永不回凭证、
+        // 30 秒断开）。所以必须先按启动、后点车机 ICCOA，或两者 10 秒内完成。
+        diag.log("BLE", "⏱ 请在车机上点开 ICCOA（配对码页）——车机打开后 10 秒内必须完成连接，否则车机自己判失败")
 
         // 后台模式不设发现超时（车机随时可能开 ICCOA；发现即唤醒）
         guard foreground else { return }
@@ -590,14 +595,14 @@ final class LinkController {
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.cachedReply == nil, self.phase == .bleScanning else { return }
             let seen = self.bleBootstrap?.scannedDeviceCount ?? 0
-            diag.warn("BLE", "12 秒未发现车机广播（本轮见到 \(seen) 个 BLE 设备，均不带 ICCOA 服务/名称）——车机可能不在附近（熄火/未开投屏）")
+            diag.warn("BLE", "30 秒未发现车机广播（本轮见到 \(seen) 个 BLE 设备，均不带 ICCOA 服务/名称）——请在车机上点开 ICCOA（配对码页），让车机开始广播")
             diag.log("管线", "停止扫描。车机就绪后再按「连接车机」")
             self.bleBootstrap?.stop()
             self.bleBootstrap = nil
             self.phase = .carNotFound
         }
         bleTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
     }
 
     /// b112：弹码后把本轮"等凭证"窗口从 20 秒放宽到 60 秒（读码 + 输码，
