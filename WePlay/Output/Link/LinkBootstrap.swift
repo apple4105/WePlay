@@ -166,14 +166,25 @@ final class LinkBootstrap: NSObject {
     /// 是否已经用过"输码后再发一次"的机会
     private var pinRetryUsed = false
 
-    private func requestCredentials(forceAfterPin: Bool = false) {
-        // 默认只发一次；只有用户刚输入 PIN 才允许一次补发。
+    /// b120：订阅后补发 Client Info 的次数（最多两次）
+    private var resendUsed = 0
+
+    private func requestCredentials(forceAfterPin: Bool = false, isResend: Bool = false) {
+        // 默认只发一次；输码补发与订阅后重推各有限额。
         if credentialWriteStarted {
-            guard forceAfterPin, !pinRetryUsed else {
-                onLog?("[link] 已发过请求，跳过重复发送（避免身份/重试风暴）")
-                return
+            if isResend {
+                guard resendUsed < 2 else {
+                    onLog?("[link] 补发次数已用完，跳过")
+                    return
+                }
+                resendUsed += 1
+            } else {
+                guard forceAfterPin, !pinRetryUsed else {
+                    onLog?("[link] 已发过请求，跳过重复发送（避免身份/重试风暴）")
+                    return
+                }
+                pinRetryUsed = true
             }
-            pinRetryUsed = true
         }
         guard let peripheral, let phoneCharacteristic else {
             onFailure?(LinkError.characteristicMissing("phone \(Link.phoneCharacteristicUUID)"))
@@ -523,6 +534,27 @@ extension LinkBootstrap: CBPeripheralDelegate {
         if !cccdEnabled, let c = headUnitCharacteristic, let p = peripheral_ {
             cccdEnabled = true
             enableHeadUnitNotifications(on: c, via: p)
+            schedulePostSubscribeResend()
+        }
+    }
+
+    /// b120：订阅后补发 Client Info。
+    ///
+    /// 车机建组成功后会在收到 Client Info 的瞬间推 Server Info；若此时 iOS 的
+    /// CCCD 订阅还没生效，这一次推送会被丢弃（车机不重发），表现就是"写成功、
+    /// DIRECT 热点已出现、但永远收不到凭证"。订阅发出后再补发一次/两次
+    /// Client Info，车机会走 createGroupForClient 的"复用已有组"分支并重新
+    /// 推送，这次通知就能落到已订阅的链路上。
+    private func schedulePostSubscribeResend() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.replyPending, self.isConnected else { return }
+            self.onLog?("[link] 订阅后 1.2 秒仍无凭证 → 补发 Client Info（让车机重推 Server Info）")
+            self.requestCredentials(forceAfterPin: false, isResend: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, self.replyPending, self.isConnected else { return }
+                self.onLog?("[link] 第二次补发 Client Info")
+                self.requestCredentials(forceAfterPin: false, isResend: true)
+            }
         }
     }
 }
