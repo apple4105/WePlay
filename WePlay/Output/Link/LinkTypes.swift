@@ -46,10 +46,10 @@ enum Link {
     /// "the phone don't support wireless connection. please plugin USB" →
     /// 立刻报失败；而手机发 1002 时车机在"仅 P2P"配置下会自动回退到 P2P
     /// （"phone expect ap connection, car only supports p2p, use p2p instead"）。
-    /// 即 1002 在三种车机配置（P2P/AP/双模）下都有可用路径，1001 不是。
-    /// 设置页可切换（1001/1002/1003）。
-    static let defaultClientInfoType: Int = 1002
-    static let clientInfoTypeKey = "client_info_type"
+    /// b122：对齐 OpenXPlay 默认 type=1001（P2P）。设置页仍可切 1002/1003。
+    /// 存储键升级为 v2，避免已安装版本里的旧 1002 设置覆盖本次默认值。
+    static let defaultClientInfoType: Int = 1001
+    static let clientInfoTypeKey = "client_info_type_v2"
 
     // MARK: - 载荷
 

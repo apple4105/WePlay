@@ -214,7 +214,9 @@ final class LinkBootstrap: NSObject {
                 "\"id\":\(esc(clientID))",
                 "\"name\":\(esc(HostIdentity.deviceName))",
                 "\"model\":\"iPhone\"",
-                "\"band\":0",
+                // b122：对齐 OpenXPlay 默认值 band=1（5GHz）。车机用 band 计算
+                // P2P 工作信道，band=0 可能落到不支持的信道而卡住建组。
+                "\"band\":1",
                 "\"mac\":\"02:00:00:00:00:00\"",
             ]
             if let pin = lastPinCode, !pin.isEmpty {
@@ -536,14 +538,8 @@ extension LinkBootstrap: CBPeripheralDelegate {
             return
         }
         onLog?("[link] 写特征成功（车机 GATT 回了写确认）")
-        // b121：先不订阅，直接轮询读 9102。
-        // 车机把 Server Info 先 setValue 到 9102（权限=可读）再 notify；而 iOS 的
-        // setNotifyValue 在本车机上从不回确认，会把后续 GATT 操作全部堵死（b120
-        // 补发没有写确认即此）。读取不依赖订阅，能绕开这个队列死锁。
-        if !readPollingStarted, let c = headUnitCharacteristic {
-            readPollingStarted = true
-            startReadPolling(c)
-        } else if !cccdEnabled, let c = headUnitCharacteristic, let p = peripheral_ {
+        // b122：恢复写确认后立即订阅（b121 已证 9102 不可读，轮询只会拖延 4 秒）。
+        if !cccdEnabled, let c = headUnitCharacteristic, let p = peripheral_ {
             cccdEnabled = true
             enableHeadUnitNotifications(on: c, via: p)
         }
