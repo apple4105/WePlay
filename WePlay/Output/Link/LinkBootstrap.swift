@@ -169,6 +169,10 @@ final class LinkBootstrap: NSObject {
     /// b120：订阅后补发 Client Info 的次数（最多两次）
     private var resendUsed = 0
 
+    /// b121：是否已开始轮询读取 9102
+    private var readPollingStarted = false
+    private var readPolls = 0
+
     private func requestCredentials(forceAfterPin: Bool = false, isResend: Bool = false) {
         // 默认只发一次；输码补发与订阅后重推各有限额。
         if credentialWriteStarted {
@@ -477,11 +481,17 @@ extension LinkBootstrap: CBPeripheralDelegate {
         }
     }
 
-    /// 车机通过通知推送凭证；请求只在特征发现时发送一次。
+    /// 车机通过通知/读取返回凭证；请求只在特征发现时发送一次。
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard characteristic.uuid == Link.headUnitCharacteristicUUID else { return }
-        if let error { onFailure?(error); return }
-        guard let data = characteristic.value, !data.isEmpty else { return }
+        if let error {
+            onLog?("[link] 读取 9102 失败：\(error.localizedDescription)（第 \(readPolls) 次）")
+            return
+        }
+        guard let data = characteristic.value, !data.isEmpty else {
+            onLog?("[link] 读取 9102 返回空值（第 \(readPolls) 次）")
+            return
+        }
 
         replyPending = false
         onLog?("[link] ← HeadUnitReply (\(data.count) B；内容已隐藏)")
@@ -526,15 +536,43 @@ extension LinkBootstrap: CBPeripheralDelegate {
             return
         }
         onLog?("[link] 写特征成功（车机 GATT 回了写确认）")
-        // **写成功之后才订阅**（顺序刻意放最后）：
-        // 车机的 GATT server 对描述符写**从不回 ATT Write Response**（CarBridge 注释 +
-        // b89 日志双证：setNotifyValue 一调，后面的写就再也拿不到确认）。
-        // 所以订阅放在最后——它可能挂死，但此时已经没有任何 GATT 操作需要它让路；
-        // 若车机在订阅成立时推送 Server Info，我们仍能收到。
-        if !cccdEnabled, let c = headUnitCharacteristic, let p = peripheral_ {
+        // b121：先不订阅，直接轮询读 9102。
+        // 车机把 Server Info 先 setValue 到 9102（权限=可读）再 notify；而 iOS 的
+        // setNotifyValue 在本车机上从不回确认，会把后续 GATT 操作全部堵死（b120
+        // 补发没有写确认即此）。读取不依赖订阅，能绕开这个队列死锁。
+        if !readPollingStarted, let c = headUnitCharacteristic {
+            readPollingStarted = true
+            startReadPolling(c)
+        } else if !cccdEnabled, let c = headUnitCharacteristic, let p = peripheral_ {
             cccdEnabled = true
             enableHeadUnitNotifications(on: c, via: p)
-            schedulePostSubscribeResend()
+        }
+    }
+
+    /// b121：轮询读取 9102，最多 8 次（约 4 秒）；仍无结果再退回订阅路径。
+    private func startReadPolling(_ c: CBCharacteristic) {
+        readPolls = 0
+        pollRead(c)
+    }
+
+    private func pollRead(_ c: CBCharacteristic) {
+        guard replyPending, isConnected else { return }
+        readPolls += 1
+        onLog?("[link] 读取 9102（第 \(readPolls)/8 次）")
+        peripheral?.readValue(for: c)
+        if readPolls >= 8 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.replyPending else { return }
+                if !self.cccdEnabled, let c = self.headUnitCharacteristic, let p = self.peripheral_ {
+                    self.cccdEnabled = true
+                    self.onLog?("[link] 读取未拿到凭证 → 转入订阅路径")
+                    self.enableHeadUnitNotifications(on: c, via: p)
+                }
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.pollRead(c)
         }
     }
 
