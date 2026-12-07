@@ -543,12 +543,11 @@ final class LinkController {
         // 配对码由 UI 输入 → submitPin → 丢弃当前链路、带码重连（b113）
         // b112：6 秒无回复时在 GATT 存活窗口内弹码（ft-app 首配流程），
         // 并把本轮总超时从 20 秒放宽到 60 秒，留出读码+输码时间。
-        // b119：不再自动弹配对码输入——车机反汇编已证 PIN 不参与 BLE 建网
-        //（车机只解析 id/name/model/band/mac/type）。此处的静默几乎总是
-        //"车机 ICCOA 打开已超 10 秒、自己判失败"，正确处理是重开车机 ICCOA
-        // 并立即重连；弹框只会诱导用户输码并触发无意义的重连。
+        // b124：恢复 b92 的"握不上手才弹码"——先不带码写一次，6 秒无回复才请
+        // 用户输入车机屏幕配对码，并在**同一条链路**上带码重发。
         bleBootstrap.onPinCodeRequired = { _ in
-            diag.log("BLE", "车机未回凭证：最可能是车机 ICCOA 打开已超过 10 秒（车机自己判了失败，之后请求全部丢弃）。请重新点开车机 ICCOA 并立即重按启动——配对码对 BLE 建网无效，不需要输入")
+            diag.log("BLE", "车机未回应不带码的请求——请看车机屏幕配对码并输入（b92 同款流程）")
+            DispatchQueue.main.async { PipelineState.shared.pinRequired = true }
         }
 
         let foreground = UIApplication.shared.applicationState == .active
@@ -830,19 +829,12 @@ final class LinkController {
         if carlinkSession?.awaitingPin == true {
             savedPin = code
             carlinkSession?.submitPin(code)
-        } else if phase == .bleScanning || phase == .bleConnected {
+        } else if let bs = bleBootstrap, bs.isConnected {
             savedPin = code
             savedPinAt = Date()
-            // b113：不在这条已被 setNotifyValue 挂死的 GATT 链路上补发——
-            // 丢弃当前链路，新链路第一笔写就带 PIN（写完确认再订阅）。
-            // b112 实证：订阅后补发的带码写连写确认都没有，码没送到车机。
-            Diagnostics.shared.log("BLE", "带码重连：丢弃当前 GATT，新链路首写带 PIN")
-            bleTimeout?.cancel()
-            bleTimeout = nil
-            bleBootstrap?.stop()
-            bleBootstrap = nil
-            pinForNextBleRound = code
-            scanBLE()
+            // b124：恢复 b92——在同一链路上带码补发，不重连。
+            Diagnostics.shared.log("BLE", "带码补发：同链路重写 Client Info")
+            bs.submitPinCode(code)
         } else {
             // b115：未连接时输入 = **预输码**。下一次连接的第一笔写就带 PIN
             //（OpenXPlay 0.4.0/405 同款）。本车机收到无码请求后约 10 秒就会进

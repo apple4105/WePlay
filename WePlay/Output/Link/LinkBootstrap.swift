@@ -176,23 +176,14 @@ final class LinkBootstrap: NSObject {
     /// b123：legacy 补发计划是否已启动
     private var legacyResendsScheduled = false
 
+    /// b124：恢复 b92 的重试阶梯状态
+    private var credentialAttempts = 0
+    private var rediscoveryCount = 0
+
     private func requestCredentials(forceAfterPin: Bool = false, isResend: Bool = false) {
-        // 默认只发一次；输码补发与订阅后重推各有限额。
-        if credentialWriteStarted {
-            if isResend {
-                guard resendUsed < 4 else {
-                    onLog?("[link] 补发次数已用完，跳过")
-                    return
-                }
-                resendUsed += 1
-            } else {
-                guard forceAfterPin, !pinRetryUsed else {
-                    onLog?("[link] 已发过请求，跳过重复发送（避免身份/重试风暴）")
-                    return
-                }
-                pinRetryUsed = true
-            }
-        }
+        // b124：恢复 b92 阶梯——允许按重试计划重复写入；同一 id 保持不变，
+        // 车机把重复 Client Info 当作同一设备的重申（b92 正是这样拿到凭证的）。
+        credentialWriteStarted = true
         guard let peripheral, let phoneCharacteristic else {
             onFailure?(LinkError.characteristicMissing("phone \(Link.phoneCharacteristicUUID)"))
             return
@@ -217,9 +208,7 @@ final class LinkBootstrap: NSObject {
                 "\"id\":\(esc(clientID))",
                 "\"name\":\(esc(HostIdentity.deviceName))",
                 "\"model\":\"iPhone\"",
-                // b122：对齐 OpenXPlay 默认值 band=1（5GHz）。车机用 band 计算
-                // P2P 工作信道，band=0 可能落到不支持的信道而卡住建组。
-                "\"band\":1",
+                "\"band\":0",
                 "\"mac\":\"02:00:00:00:00:00\"",
             ]
             if let pin = lastPinCode, !pin.isEmpty {
@@ -228,12 +217,14 @@ final class LinkBootstrap: NSObject {
             fields.append("\"type\":\(clientInfoType)")
             let json = Data(("{" + fields.joined(separator: ",") + "}").utf8)
 
-            // 保留当前真机验证过的 withResponse 写入顺序；BLE 回复可能由通知送达。
+            // b124（b92 阶梯）：第一次 withResponse（要车机回写确认），后续
+            // withoutResponse（不等 ACK，避免重试被队列卡住）。
             let maxWith = peripheral.maximumWriteValueLength(for: .withResponse)
-            let writeType: CBCharacteristicWriteType = json.count <= maxWith ? .withResponse : .withoutResponse
+            let writeType: CBCharacteristicWriteType =
+                (credentialAttempts == 0 && json.count <= maxWith) ? .withResponse : .withoutResponse
 
             onLog?("[link] 写入上限：withResponse=\(maxWith) B；请求 \(json.count) B")
-            onLog?("[link] → PhoneRequest（\(writeType == .withResponse ? "withResponse" : "withoutResponse")，PIN=\(lastPinCode == nil ? "无" : "有")，type=\(clientInfoType))")
+            onLog?("[link] → PhoneRequest 第\(credentialAttempts + 1)次（\(writeType == .withResponse ? "withResponse" : "withoutResponse")，PIN=\(lastPinCode == nil ? "无" : "有")，type=\(clientInfoType))")
 
             replyPending = true
             peripheral.writeValue(json, for: phoneCharacteristic, type: writeType)
@@ -258,14 +249,37 @@ final class LinkBootstrap: NSObject {
     private func scheduleReplyWatchdog() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self, self.replyPending else { return }
-            if self.pinPromptIssued {
-                self.onLog?("[link] 带码请求（PIN=有）后 6 秒仍无凭证回复——码可能已过期（车机约 120 秒一换），重试用最新码")
+            if !self.hasPin && !self.pinPromptIssued {
+                self.pinPromptIssued = true
+                self.onLog?("[link] 车机未回应不带码的请求——首次配对需要车机屏幕上的 6 位配对码")
+                self.onPinCodeRequired?(self.clientID)
+            }
+            guard self.credentialAttempts < 1 else {
+                guard self.rediscoveryCount < 1 else {
+                    self.onLog?("[link] ⚠️ 重新发现后仍无凭证回复（写入/通知均无响应）")
+                    return
+                }
+                self.rediscoveryCount += 1
+                self.onLog?("[link] ⚠️ 两次请求均无回复——重新发现服务与特征后再试（b92 同款对策）")
+                self.rediscoverServices()
                 return
             }
-            self.pinPromptIssued = true
-            self.onLog?("[link] 6 秒无凭证回复 → 车机可能在等首次配对码：看车机 ICCOA 页上的 6 位码并输入")
-            self.onPinCodeRequired?(self.clientID)
+            self.credentialAttempts += 1
+            self.onLog?("[link] ⚠️ 6 秒无凭证回复——第2次写入（withoutResponse，带码状态=\(self.hasPin)）")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.requestCredentials()
+            }
         }
+    }
+
+    /// b124（b92）：重新发现服务与特征后再写一次。
+    private func rediscoverServices() {
+        guard let peripheral else { return }
+        credentialAttempts = 0
+        cccdEnabled = false
+        phoneCharacteristic = nil
+        headUnitCharacteristic = nil
+        peripheral.discoverServices([Link.serviceUUID])
     }
 
 }
@@ -541,13 +555,10 @@ extension LinkBootstrap: CBPeripheralDelegate {
             return
         }
         onLog?("[link] 写特征成功（车机 GATT 回了写确认）")
-        // b123：先走 OpenXPlay 的 legacy 路径——不订阅，直接补发 Client Info。
-        // 车机对 CCCD 写从不应答，一旦 setNotifyValue 挂起，后续写全部被队列堵死
-        // （b120 实证）。OpenXPlay 在 CCCD 超时后也是跳过订阅直接写、照样能收到
-        // 车机的 indication；这里先验证 iOS 是否同样能收到，8 秒后再退回订阅。
-        if !legacyResendsScheduled, let c = headUnitCharacteristic, let p = peripheral_ {
-            legacyResendsScheduled = true
-            scheduleLegacyResends(c, p)
+        // b124：恢复 b92/b103 的"写确认后立即订阅"。
+        if !cccdEnabled, let c = headUnitCharacteristic, let p = peripheral_ {
+            cccdEnabled = true
+            enableHeadUnitNotifications(on: c, via: p)
         }
     }
 
