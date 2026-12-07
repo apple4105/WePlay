@@ -173,11 +173,14 @@ final class LinkBootstrap: NSObject {
     private var readPollingStarted = false
     private var readPolls = 0
 
+    /// b123：legacy 补发计划是否已启动
+    private var legacyResendsScheduled = false
+
     private func requestCredentials(forceAfterPin: Bool = false, isResend: Bool = false) {
         // 默认只发一次；输码补发与订阅后重推各有限额。
         if credentialWriteStarted {
             if isResend {
-                guard resendUsed < 2 else {
+                guard resendUsed < 4 else {
                     onLog?("[link] 补发次数已用完，跳过")
                     return
                 }
@@ -538,10 +541,33 @@ extension LinkBootstrap: CBPeripheralDelegate {
             return
         }
         onLog?("[link] 写特征成功（车机 GATT 回了写确认）")
-        // b122：恢复写确认后立即订阅（b121 已证 9102 不可读，轮询只会拖延 4 秒）。
-        if !cccdEnabled, let c = headUnitCharacteristic, let p = peripheral_ {
-            cccdEnabled = true
-            enableHeadUnitNotifications(on: c, via: p)
+        // b123：先走 OpenXPlay 的 legacy 路径——不订阅，直接补发 Client Info。
+        // 车机对 CCCD 写从不应答，一旦 setNotifyValue 挂起，后续写全部被队列堵死
+        // （b120 实证）。OpenXPlay 在 CCCD 超时后也是跳过订阅直接写、照样能收到
+        // 车机的 indication；这里先验证 iOS 是否同样能收到，8 秒后再退回订阅。
+        if !legacyResendsScheduled, let c = headUnitCharacteristic, let p = peripheral_ {
+            legacyResendsScheduled = true
+            scheduleLegacyResends(c, p)
+        }
+    }
+
+    /// b123：legacy 模式——不订阅，按 1.5 秒间隔补发 Client Info，最多 3 次；
+    /// 8 秒仍无凭证再执行一次 setNotifyValue 作为兜底。
+    private func scheduleLegacyResends(_ c: CBCharacteristic, _ p: CBPeripheral) {
+        for (index, delay) in [1.5, 3.0, 4.5].enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.replyPending, self.isConnected else { return }
+                self.onLog?("[link] legacy：第 \(index + 1) 次补发 Client Info（未订阅）")
+                self.requestCredentials(forceAfterPin: false, isResend: true)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+            guard let self, self.replyPending else { return }
+            if !self.cccdEnabled {
+                self.cccdEnabled = true
+                self.onLog?("[link] legacy 8 秒无凭证 → 退回订阅")
+                self.enableHeadUnitNotifications(on: c, via: p)
+            }
         }
     }
 
