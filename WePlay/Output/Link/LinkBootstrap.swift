@@ -60,9 +60,11 @@ final class LinkBootstrap: NSObject {
 
     override init() {
         super.init()
-        // 状态恢复标识：App 被系统杀掉后，BLE 事件仍能把它拉回后台
-        central = CBCentralManager(delegate: self, queue: nil,
-                                   options: [CBCentralManagerOptionRestoreIdentifierKey: "weplay.ble.central"])
+        // b127：去掉状态恢复标识，做一次干净对照。
+        // iOS 会把上一次连接的 peripheral/characteristic 状态（包括 isNotifying）
+        // 通过 willRestoreState 恢复回来；旧特征对象可能带着"已订阅"缓存，
+        // 使 setNotifyValue 被 CoreBluetooth 跳过。OpenXPlay 没有这条恢复路径。
+        central = CBCentralManager(delegate: self, queue: nil)
     }
 
     // MARK: - 公开动作
