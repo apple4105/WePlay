@@ -414,11 +414,18 @@ extension LinkBootstrap: CBPeripheralDelegate {
             }
         }
 
-        // 长城车机的 GATT 队列在订阅前写入时序最稳定：先写 Client Info，
-        // 写确认后再 setNotifyValue，Server Info 仍会通过后续通知送达。
-        requestCredentials()
-        if let headUnitCharacteristic {
-            peripheral.discoverDescriptors(for: headUnitCharacteristic)
+        // b125：干净验证 CCCD-first——先订阅，等确认后再写 Client Info。
+        // b107 当年只等 2 秒就 fallback 写入，污染了队列，不能作为结论。
+        if let c = headUnitCharacteristic {
+            peripheral.discoverDescriptors(for: c)
+            cccdEnabled = true
+            enableHeadUnitNotifications(on: c, via: peripheral)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                guard let self, self.replyPending == false, self.cccdConfirmed == false, self.isConnected else { return }
+                self.onLog?("[link] ⚠️ CCCD-first 15 秒无确认——本车机 iOS 订阅不可用")
+            }
+        } else {
+            requestCredentials()
         }
     }
 
@@ -497,6 +504,11 @@ extension LinkBootstrap: CBPeripheralDelegate {
             cccdConfirmed = true
             onLog?("[link] ✅ CCCD 订阅已确认（isNotifying=\(characteristic.isNotifying)）")
             cccdEnabled = characteristic.isNotifying
+            // b125：订阅确认后才写 Client Info
+            if !credentialWriteStarted {
+                onLog?("[link] 订阅确认 → 写入 Client Info")
+                requestCredentials()
+            }
         }
     }
 
@@ -555,11 +567,7 @@ extension LinkBootstrap: CBPeripheralDelegate {
             return
         }
         onLog?("[link] 写特征成功（车机 GATT 回了写确认）")
-        // b124：恢复 b92/b103 的"写确认后立即订阅"。
-        if !cccdEnabled, let c = headUnitCharacteristic, let p = peripheral_ {
-            cccdEnabled = true
-            enableHeadUnitNotifications(on: c, via: p)
-        }
+        // b125：CCCD 已在写入前订阅，这里不再重复。
     }
 
     /// b123：legacy 模式——不订阅，按 1.5 秒间隔补发 Client Info，最多 3 次；
