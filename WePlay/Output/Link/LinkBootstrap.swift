@@ -416,18 +416,11 @@ extension LinkBootstrap: CBPeripheralDelegate {
             }
         }
 
-        // b125：干净验证 CCCD-first——先订阅，等确认后再写 Client Info。
-        // b107 当年只等 2 秒就 fallback 写入，污染了队列，不能作为结论。
-        if let c = headUnitCharacteristic {
-            peripheral.discoverDescriptors(for: c)
-            cccdEnabled = true
-            enableHeadUnitNotifications(on: c, via: peripheral)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-                guard let self, self.replyPending == false, self.cccdConfirmed == false, self.isConnected else { return }
-                self.onLog?("[link] ⚠️ CCCD-first 15 秒无确认——本车机 iOS 订阅不可用")
-            }
-        } else {
-            requestCredentials()
+        // b128：恢复 b124 基线——先写 Client Info，写确认后再订阅。
+        // b125/b127 已证本车机对 CCCD 写不应答，CCCD-first 连写都发不出去。
+        requestCredentials()
+        if let headUnitCharacteristic {
+            peripheral.discoverDescriptors(for: headUnitCharacteristic)
         }
     }
 
@@ -469,17 +462,8 @@ extension LinkBootstrap: CBPeripheralDelegate {
     /// 订阅对端特征的通知（标准 API）。
     private func enableHeadUnitNotifications(on characteristic: CBCharacteristic, via peripheral: CBPeripheral) {
         if characteristic.properties.contains(.notify) {
-            // b126：iOS 会缓存上一次连接成功的 CCCD 订阅状态；缓存为"已订阅"时，
-            // 再次 setNotifyValue(true) 会被 CoreBluetooth 直接跳过——既不写
-            // CCCD、也不回调，而车机侧订阅已在断开时清零 → 永远收不到通知。
-            // 先强制关闭一次（写 CCCD=0x0000），再重新开启，逼出真实写入。
-            onLog?("[link] 强制重置订阅状态：setNotifyValue(false) → (true)，绕过 iOS CCCD 缓存")
-            peripheral.setNotifyValue(false, for: characteristic)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                guard let self, self.isConnected else { return }
-                self.onLog?("[link] setNotifyValue(true)（订阅通知，CCCD 0x0001）")
-                self.peripheral?.setNotifyValue(true, for: characteristic)
-            }
+            onLog?("[link] setNotifyValue(true)（订阅通知，CCCD 0x0001）")
+            peripheral.setNotifyValue(true, for: characteristic)
             // b115：3 秒仍无 CCCD 确认 = 车机没应答描述符写 → 订阅挂起。
             // 若车机"只在收到 Client Info 时推一次 Server Info"，这次推送因 iOS
             // 未订阅会直接丢弃（xhcoding 手册：它不重发）。
@@ -511,18 +495,10 @@ extension LinkBootstrap: CBPeripheralDelegate {
             let ne = error as NSError
             onLog?("[link] CCCD 订阅失败：\(ne.localizedDescription) [\(ne.domain) \(ne.code)] → 兼容路径直写 PhoneRequest")
             requestCredentials()
-        } else if !characteristic.isNotifying {
-            // b126：这是强制 setNotifyValue(false) 的回调，继续等 true 的回调
-            onLog?("[link] CCCD 已关闭（重置缓存）")
         } else {
             cccdConfirmed = true
             onLog?("[link] ✅ CCCD 订阅已确认（isNotifying=\(characteristic.isNotifying)）")
             cccdEnabled = characteristic.isNotifying
-            // b125：订阅确认后才写 Client Info
-            if !credentialWriteStarted {
-                onLog?("[link] 订阅确认 → 写入 Client Info")
-                requestCredentials()
-            }
         }
     }
 
